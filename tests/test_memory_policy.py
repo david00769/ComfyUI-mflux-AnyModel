@@ -79,7 +79,8 @@ import inspect
 params = inspect.signature(nodes.MfluxModelLoader.load).parameters
 check("load takes low_ram", "low_ram" in params)
 check("low_ram defaults on", params["low_ram"].default is True)
-check("low_ram is the last parameter", list(params)[-1] == "low_ram")
+check("local_model (#10), then low_ram (#9), then engine, each appended last",
+      list(params)[-3:] == ["local_model", "low_ram", "engine"])
 
 print("keep_loaded off makes the loader run again on every queue")
 import math
@@ -105,11 +106,6 @@ check("a tiling config the model already had is kept", own.tiling_config == "min
 with mp.LowRamState(FakeInstance(), False):
     mx.set_cache_limit(3 * 1000**3)
 check("low_ram off leaves the limit alone", mx.set_cache_limit(7 * 1000**3) == 3 * 1000**3)
-
-print("no shell hooks")
-check("memory_policy runs no commands", not hasattr(mp, "run_hook"))
-src = open(os.path.join(os.path.dirname(os.path.abspath(mp.__file__)), "nodes.py")).read()
-check("nodes.py reads no MFLUX_BEFORE_LOAD / MFLUX_AFTER_FREE", "MFLUX_BEFORE_LOAD" not in src and "MFLUX_AFTER_FREE" not in src)
 
 print("two samplers on one keep_loaded-off loader")
 import PIL.Image

@@ -5,6 +5,16 @@ based on Keep a Changelog.
 
 ## Unreleased
 
+- The loader takes `engine` (default `mflux`, so nothing changes until you pick it). `mlx-serve`
+  sends the job to a running [mlx-serve](https://github.com/ddalcu/mlx-serve) server, which is
+  faster on Apple Silicon for Qwen-Image 2.1, FLUX.2 Klein and MOSS-Image (measured table in the
+  README) at the cost of more memory. Packs only mlx-serve can run go in a new `mlx_serve` model
+  folder and show in `local_model` as `[mlx-serve] <name>`; `mlx-serve (pack decides)` is the
+  `model` entry for a pack mflux has no alias for. The memory hooks wrap each job, and Cancel stops
+  it. A mask is applied as the composite; LoRA, ControlNet and `quantize` stay mflux-only. The
+  client is stdlib-only (`mlxserve_client.py`), tested against a fake server in `tests/test_mlxserve.py`.
+  The local branch keeps `MFLUX_BEFORE_LOAD` / `MFLUX_AFTER_FREE` as a memory lease: taken
+  once before a model loads, given back once nothing is resident.
 - The loader takes `local_model`, a dropdown of model folders in ComfyUI's new `mflux` model
   paths (`models/mflux`, or an `mflux:` entry in `extra_model_paths.yaml`). It overrides
   `model_path`, so a local pack no longer has to be typed in. It is the last widget, so saved
