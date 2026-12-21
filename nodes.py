@@ -768,12 +768,28 @@ def _mlxserve_handle(model, quantize, model_path, lora, controlnet_path, keep_lo
 
 def _load_instance(cls, cfg, path, q, lp, ls, cn_paths, controlnet_strength, bake_lora,
                    keep_loaded, free_comfy_first, cache_key, model):
-    """Return (instance, lora_note): the cached module, or a fresh build."""
-    lora_note = ""
+    """Return (instance, lora_note): the cached module, or a fresh build under the memory lease."""
     if keep_loaded and _CACHE["key"] == cache_key:
-        return _CACHE["model"], lora_note
+        return _CACHE["model"], ""
     if free_comfy_first:
         _free_comfy()
+    policy = _memory_policy()
+    policy.acquire_lease()
+    try:
+        instance, lora_note = _build_instance(cls, cfg, path, q, lp, ls, cn_paths,
+                                              controlnet_strength, bake_lora, model)
+    except Exception:
+        if _CACHE.get("model") is None:
+            policy.release_lease()
+        raise
+    _CACHE["key"] = cache_key if keep_loaded else None
+    _CACHE["model"] = instance if keep_loaded else None
+    return instance, lora_note
+
+
+def _build_instance(cls, cfg, path, q, lp, ls, cn_paths, controlnet_strength, bake_lora, model):
+    """Build the mflux module. Returns (instance, lora_note)."""
+    lora_note = ""
     try:
         instance = D.build_model(
             cls, quantize=q, model_config=cfg, model_path=path,
@@ -804,8 +820,6 @@ def _load_instance(cls, cfg, path, q, lp, ls, cn_paths, controlnet_strength, bak
             ) from e
         else:
             raise
-    _CACHE["key"] = cache_key if keep_loaded else None
-    _CACHE["model"] = instance if keep_loaded else None
     return instance, lora_note
 
 
@@ -994,7 +1008,10 @@ class MfluxModelSampler:
             # keep_loaded off: the decoded PIL already exists (or generate raised).
             # Drop the module either way so a failed run does not keep it in memory.
             if not bool(getattr(handle, "keep_loaded", True)):
-                _memory_policy().release_model(handle, _CACHE)
+                policy = _memory_policy()
+                policy.release_model(handle, _CACHE)
+                if _CACHE.get("model") is None:
+                    policy.release_lease()
 
         return _finish(handle, gen, payload, forwarded, notes, mask_mode, mask_feather)
 
@@ -1077,7 +1094,7 @@ def _generate_mlxserve(handle, prompt, negative_prompt, seed, steps, guidance, w
         if bar is not None and total:
             bar.update_absolute(step, total)
 
-    policy.run_hook("MFLUX_BEFORE_LOAD", required=True)
+    policy.acquire_lease()
     try:
         client.load(url, handle.remote_model)
         png = client.generate(url, body, on_progress=progress, interrupted=_interrupted)
@@ -1093,7 +1110,8 @@ def _generate_mlxserve(handle, prompt, negative_prompt, seed, steps, guidance, w
                 client.unload(url, handle.remote_model)
             except Exception as e:  # the job's outcome stands; a failed unload is reported, not raised
                 notes.append(f"[mflux] mlx-serve unload failed: {e}")
-            policy.run_hook("MFLUX_AFTER_FREE", required=False)
+            if _CACHE.get("model") is None:
+                policy.release_lease()
     forwarded = {k: v for k, v in body.items() if k not in ("image", "ref_images", "stream", "response_format")}
     return Image.open(io.BytesIO(png)).convert("RGB"), forwarded, notes
 

@@ -15,8 +15,15 @@ MemorySaver also changes state that outlives the run: `mx.set_cache_limit` is
 global to the process, and it puts a TilingConfig on models that allow tiling.
 LowRamState puts both back afterwards, so turning low_ram off takes effect on
 the next run, kept model included.
+
+Local only (not in the upstream PR): MFLUX_BEFORE_LOAD and MFLUX_AFTER_FREE are
+optional shell commands that take and give back an external memory lease. They
+pair up: the lease is taken once before a model loads, while none is held, and
+given back once nothing is resident. Unset means the node does not wait.
 """
 import gc
+import os
+import subprocess
 
 # Decimal GB, matching mflux's CLI (`cache_limit_bytes or 1000**3`).
 CACHE_LIMIT_BYTES = 1000**3
@@ -149,3 +156,53 @@ def release_model(handle, cache):
         mx.clear_cache()
     except Exception:
         pass
+
+
+def run_hook(env_name, *, required):
+    """Run the shell command in `env_name`. Empty or unset is success.
+
+    `required` raises on a non-zero exit. The after-free hook is not required:
+    the image is already decoded, and a resume failure must not throw it away.
+    """
+    cmd = os.environ.get(env_name, "").strip()
+    if not cmd:
+        return ""
+    try:
+        proc = subprocess.run(
+            cmd, shell=True, capture_output=True, text=True, timeout=180,
+        )
+    except subprocess.TimeoutExpired as exc:
+        msg = f"{env_name} timed out after 180s"
+        print(f"[mflux] {msg}")
+        if required:
+            raise RuntimeError(msg) from exc
+        return msg
+    tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-800:]
+    if proc.returncode != 0:
+        msg = f"{env_name} exited {proc.returncode}: {tail}"
+        print(f"[mflux] {msg}")
+        if required:
+            raise RuntimeError(msg)
+        return msg
+    if tail:
+        print(f"[mflux] {env_name}: {tail}")
+    return tail
+
+
+_LEASE = {"held": False}
+
+
+def acquire_lease():
+    """Run MFLUX_BEFORE_LOAD unless the lease is already held (a kept or reloaded model)."""
+    if _LEASE["held"]:
+        return
+    run_hook("MFLUX_BEFORE_LOAD", required=True)
+    _LEASE["held"] = True
+
+
+def release_lease():
+    """Run MFLUX_AFTER_FREE once for the lease acquire_lease took. No lease, no hook."""
+    if not _LEASE["held"]:
+        return
+    _LEASE["held"] = False
+    run_hook("MFLUX_AFTER_FREE", required=False)
