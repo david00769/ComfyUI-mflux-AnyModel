@@ -17,8 +17,9 @@ based on Keep a Changelog.
   generate call: a 1 GB MLX cache cap, the text encoder dropped after encoding, and the
   transformer dropped before the VAE decode when `keep_loaded` is off and there is at most
   one reference image. `keep_loaded` off also drops the module and clears the MLX cache
-  after the image is decoded. `MFLUX_BEFORE_LOAD` and `MFLUX_AFTER_FREE`, when set, are
-  shell commands run around the load and the release.
+  after the image is decoded, and a second sampler on the same loader loads it again. The
+  cache cap and the tiling config MemorySaver sets are put back after the run, so turning
+  `low_ram` off takes effect on the next run.
 
 ## 0.11.1
 

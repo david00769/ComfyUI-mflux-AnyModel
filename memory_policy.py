@@ -11,12 +11,12 @@ otherwise stack one saver per run, because its CallbackRegistry survives.
 `keep_loaded` keeps the text encoder and the transformer on the module so the
 next prompt can reuse them. The cache cap still applies for that run.
 
-MFLUX_BEFORE_LOAD and MFLUX_AFTER_FREE are optional shell commands. Unset means
-the node does not wait. This is the whole external memory-lease hook.
+MemorySaver also changes state that outlives the run: `mx.set_cache_limit` is
+global to the process, and it puts a TilingConfig on models that allow tiling.
+LowRamState puts both back afterwards, so turning low_ram off takes effect on
+the next run, kept model included.
 """
 import gc
-import os
-import subprocess
 
 # Decimal GB, matching mflux's CLI (`cache_limit_bytes or 1000**3`).
 CACHE_LIMIT_BYTES = 1000**3
@@ -44,6 +44,57 @@ def make_saver(instance, low_ram, keep_loaded, n_images):
         return None
     from mflux.callbacks.instances.memory_saver import MemorySaver
     return MemorySaver(model=instance, **settings)
+
+
+class LowRamState:
+    """Snapshot what MemorySaver changes outside the run, and restore it on exit.
+
+    Enter before make_saver: the saver sets the cache limit and the tiling config
+    in its constructor. mx.set_cache_limit returns the previous limit, so setting
+    the 1 GB cap here (the saver sets the same value) is how the old one is read.
+    Inactive (low_ram off) it does nothing.
+    """
+
+    _UNSET = object()
+
+    def __init__(self, instance, active):
+        self.instance = instance
+        self.active = bool(active)
+        self.prev_limit = None
+        self.prev_tiling = self._UNSET
+
+    def __enter__(self):
+        if not self.active:
+            return self
+        if self.instance is not None:
+            self.prev_tiling = getattr(self.instance, "tiling_config", self._UNSET)
+        try:
+            import mlx.core as mx
+            self.prev_limit = mx.set_cache_limit(CACHE_LIMIT_BYTES)
+        except Exception:
+            self.prev_limit = None
+        return self
+
+    def __exit__(self, *exc):
+        if not self.active:
+            return False
+        if self.prev_limit is not None:
+            try:
+                import mlx.core as mx
+                mx.set_cache_limit(self.prev_limit)
+            except Exception:
+                pass
+        inst = self.instance
+        if inst is not None:
+            try:
+                if self.prev_tiling is self._UNSET:
+                    if "tiling_config" in getattr(inst, "__dict__", {}):
+                        del inst.tiling_config
+                else:
+                    inst.tiling_config = self.prev_tiling
+            except Exception:
+                pass
+        return False
 
 
 class CallbackWindow:
@@ -98,34 +149,3 @@ def release_model(handle, cache):
         mx.clear_cache()
     except Exception:
         pass
-
-
-def run_hook(env_name, *, required):
-    """Run the shell command in `env_name`. Empty or unset is success.
-
-    `required` raises on a non-zero exit. The after-free hook is not required:
-    the image is already decoded, and a resume failure must not throw it away.
-    """
-    cmd = os.environ.get(env_name, "").strip()
-    if not cmd:
-        return ""
-    try:
-        proc = subprocess.run(
-            cmd, shell=True, capture_output=True, text=True, timeout=180,
-        )
-    except subprocess.TimeoutExpired as exc:
-        msg = f"{env_name} timed out after 180s"
-        print(f"[mflux] {msg}")
-        if required:
-            raise RuntimeError(msg) from exc
-        return msg
-    tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-800:]
-    if proc.returncode != 0:
-        msg = f"{env_name} exited {proc.returncode}: {tail}"
-        print(f"[mflux] {msg}")
-        if required:
-            raise RuntimeError(msg)
-        return msg
-    if tail:
-        print(f"[mflux] {env_name}: {tail}")
-    return tail

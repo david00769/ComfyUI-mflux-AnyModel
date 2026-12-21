@@ -13,6 +13,7 @@ Nodes:
                       control map + strength) -> MFLUX_IMAGE.
   MfluxUpscale      — SeedVR2 one-step upscaler (its own model).
 """
+import functools
 import glob
 import json
 import os
@@ -213,6 +214,9 @@ class MfluxModelHandle:
     lora_note: str = ""
     keep_loaded: bool = True
     low_ram: bool = True
+    # Rebuilds the module after a keep_loaded-off release. Two samplers fed by one loader share
+    # this handle; the second one finds instance None and reloads instead of failing.
+    reload: object = None
 
     def __repr__(self) -> str:
         # Deliberately shallow. When a node raises, ComfyUI formats every input with str() to build
@@ -677,31 +681,23 @@ class MfluxModelLoader:
         cache_key = (family, path or model, q, tuple(lp or ()), tuple(ls or ()), base,
                      tuple(cn_paths), float(controlnet_strength), bool(bake_lora))
 
-        # Unload happens after validation, so a bad path does not drop a resident model
-        # that this load never uses. On a build failure the hold is released again.
-        run_hook = _memory_policy().run_hook
-        run_hook("MFLUX_BEFORE_LOAD", required=True)
-        try:
-            instance, lora_note = _load_instance(
-                cls, cfg, path, q, lp, ls, cn_paths, controlnet_strength, bake_lora,
-                keep_loaded, free_comfy_first, cache_key, model,
-            )
-        except Exception:
-            run_hook("MFLUX_AFTER_FREE", required=False)
-            raise
+        load_args = (cls, cfg, path, q, lp, ls, cn_paths, controlnet_strength, bake_lora,
+                     keep_loaded, free_comfy_first, cache_key, model)
+        instance, lora_note = _load_instance(*load_args)
 
         profile = C.build_profile(cls, family, cfg)
         handle = MfluxModelHandle(
             instance=instance, family=family, model_config=cfg, alias=model,
             profile=profile, cache_key=cache_key, free_comfy_first=free_comfy_first,
             lora_note=lora_note, keep_loaded=bool(keep_loaded), low_ram=bool(low_ram),
+            reload=functools.partial(_load_instance, *load_args),
         )
         return (handle,)
 
 
 def _load_instance(cls, cfg, path, q, lp, ls, cn_paths, controlnet_strength, bake_lora,
                    keep_loaded, free_comfy_first, cache_key, model):
-    """Return (instance, lora_note). A failed build leaves the caller's hold to release."""
+    """Return (instance, lora_note): the cached module, or a fresh build."""
     lora_note = ""
     if keep_loaded and _CACHE["key"] == cache_key:
         return _CACHE["model"], lora_note
@@ -740,6 +736,13 @@ def _load_instance(cls, cfg, path, q, lp, ls, cn_paths, controlnet_strength, bak
     _CACHE["key"] = cache_key if keep_loaded else None
     _CACHE["model"] = instance if keep_loaded else None
     return instance, lora_note
+
+
+def _ensure_instance(handle):
+    """Reload a handle whose module was released (keep_loaded off, an earlier sampler ran)."""
+    if getattr(handle, "instance", None) is None and getattr(handle, "reload", None) is not None:
+        handle.instance, _ = handle.reload()
+    return handle
 
 
 # --------------------------------------------------------------------------- #
@@ -801,6 +804,7 @@ class MfluxModelSampler:
                  pid_decode=False, pid_degrade_sigma=0.0, shift=0.0, sigma_schedule="",
                  mcf_max_change=0.0, unique_id=None):
         handle = model
+        _ensure_instance(handle)
         prompt = _clean_caption_prompt(prompt)
         if handle.free_comfy_first:
             _free_comfy()
@@ -811,6 +815,7 @@ class MfluxModelSampler:
             payload = MfluxImagePayload(images=[image], strength=image_strength)
 
         temps = []
+        state = None
 
         def materialize(t):
             p = _image_to_temp_png(t)
@@ -856,8 +861,11 @@ class MfluxModelSampler:
                 notes.append("[mflux] pid_decode: the live preview decodes through the VAE at base resolution; the final image is PiD's 4x re-render and will differ.")
             policy = _memory_policy()
             n_images = len(payload.images) if payload is not None else 0
+            low_ram = bool(getattr(handle, "low_ram", True))
+            state = policy.LowRamState(handle.instance, low_ram)
+            state.__enter__()
             saver = policy.make_saver(
-                handle.instance, bool(getattr(handle, "low_ram", True)),
+                handle.instance, low_ram,
                 bool(getattr(handle, "keep_loaded", True)), n_images,
             )
             callbacks = []
@@ -884,6 +892,10 @@ class MfluxModelSampler:
             with policy.CallbackWindow(handle.instance, callbacks):
                 gen = handle.instance.generate_image(**forwarded)
         finally:
+            # Put back the process-wide cache limit and the model's tiling config, so a later run
+            # with low_ram off really runs without them.
+            if state is not None:
+                state.__exit__(None, None, None)
             for p in temps:
                 if p and os.path.exists(p):
                     try:
@@ -891,11 +903,9 @@ class MfluxModelSampler:
                     except Exception:
                         pass
             # keep_loaded off: the decoded PIL already exists (or generate raised).
-            # Drop the module either way so a failed run does not leave Hermes held.
+            # Drop the module either way so a failed run does not keep it in memory.
             if not bool(getattr(handle, "keep_loaded", True)):
-                policy = _memory_policy()
-                policy.release_model(handle, _CACHE)
-                policy.run_hook("MFLUX_AFTER_FREE", required=False)
+                _memory_policy().release_model(handle, _CACHE)
 
         if getattr(handle, "lora_note", ""):
             notes = [handle.lora_note] + notes

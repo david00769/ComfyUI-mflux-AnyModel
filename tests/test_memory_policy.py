@@ -87,4 +87,62 @@ changed = nodes.MfluxModelLoader.IS_CHANGED
 check("keep_loaded off is never 'unchanged' (NaN)", math.isnan(changed(model="schnell", keep_loaded=False)))
 check("keep_loaded on keeps ComfyUI's cache", changed(model="schnell", keep_loaded=True) == changed(model="schnell", keep_loaded=True))
 
+print("LowRamState restores the cache limit and the tiling config")
+import mlx.core as mx
+mx.set_cache_limit(7 * 1000**3)
+with mp.LowRamState(FakeInstance(), True):
+    check("the cap is in force inside the run", mx.set_cache_limit(mp.CACHE_LIMIT_BYTES) == mp.CACHE_LIMIT_BYTES)
+check("the previous cache limit is back after the run", mx.set_cache_limit(7 * 1000**3) == 7 * 1000**3)
+plain = FakeInstance()
+with mp.LowRamState(plain, True):
+    plain.tiling_config = "TilingConfig()"
+check("a tiling config the run added is removed", not hasattr(plain, "tiling_config"))
+own = FakeInstance()
+own.tiling_config = "mine"
+with mp.LowRamState(own, True):
+    own.tiling_config = "TilingConfig()"
+check("a tiling config the model already had is kept", own.tiling_config == "mine")
+with mp.LowRamState(FakeInstance(), False):
+    mx.set_cache_limit(3 * 1000**3)
+check("low_ram off leaves the limit alone", mx.set_cache_limit(7 * 1000**3) == 3 * 1000**3)
+
+print("no shell hooks")
+check("memory_policy runs no commands", not hasattr(mp, "run_hook"))
+src = open(os.path.join(os.path.dirname(os.path.abspath(mp.__file__)), "nodes.py")).read()
+check("nodes.py reads no MFLUX_BEFORE_LOAD / MFLUX_AFTER_FREE", "MFLUX_BEFORE_LOAD" not in src and "MFLUX_AFTER_FREE" not in src)
+
+print("two samplers on one keep_loaded-off loader")
+import PIL.Image
+import mflux_dispatch as D
+import capability as C
+
+
+class GenInstance(FakeInstance):
+    def generate_image(self, **kwargs):
+        return PIL.Image.new("RGB", (8, 8))
+
+
+builds = []
+
+
+def fake_reload():
+    builds.append(1)
+    return GenInstance(), ""
+
+
+cls, fam = D.pick_model_class("schnell")
+h = nodes.MfluxModelHandle(
+    instance=GenInstance(), family=fam, model_config=None, alias="schnell",
+    profile=C.build_profile(cls, fam), cache_key=("k",), free_comfy_first=False,
+    keep_loaded=False, low_ram=True, reload=fake_reload,
+)
+sampler = nodes.MfluxModelSampler()
+mx.set_cache_limit(7 * 1000**3)
+for i in range(2):
+    sampler.generate(h, "a cat", "auto", width=64, height=64, live_preview=False)
+    check(f"sampler {i + 1} ran and released the model", h.instance is None)
+check("the second sampler reloaded once", len(builds) == 1)
+check("the low_ram cap did not outlive the runs", mx.set_cache_limit(7 * 1000**3) == 7 * 1000**3)
+check("repr stays shallow with a reload attached", "reload" not in repr(h))
+
 print("all memory-policy checks passed")
