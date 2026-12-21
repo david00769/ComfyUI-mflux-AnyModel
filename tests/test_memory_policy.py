@@ -141,4 +141,24 @@ check("the second sampler reloaded once", len(builds) == 1)
 check("the low_ram cap did not outlive the runs", mx.set_cache_limit(7 * 1000**3) == 7 * 1000**3)
 check("repr stays shallow with a reload attached", "reload" not in repr(h))
 
+print("the memory lease pairs up (local only)")
+import tempfile
+log = os.path.join(tempfile.mkdtemp(), "lease.log")
+os.environ["MFLUX_BEFORE_LOAD"] = f"echo before >> {log}"
+os.environ["MFLUX_AFTER_FREE"] = f"echo after >> {log}"
+mp._LEASE["held"] = False
+for _ in range(2):
+    mp.acquire_lease()        # two loads of a kept model
+check("two loads take the lease once", open(log).read().split() == ["before"])
+mp.release_lease(); mp.release_lease()
+check("it is given back once", open(log).read().split() == ["before", "after"])
+open(log, "w").close()
+builds.clear()
+h.instance = None
+h.reload = lambda: (mp.acquire_lease(), (GenInstance(), ""))[1]
+for _ in range(2):
+    sampler.generate(h, "a cat", "auto", width=64, height=64, live_preview=False)
+check("two keep_loaded-off samplers: before/after per load", open(log).read().split() == ["before", "after"] * 2)
+del os.environ["MFLUX_BEFORE_LOAD"], os.environ["MFLUX_AFTER_FREE"]
+
 print("all memory-policy checks passed")
